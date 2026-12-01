@@ -1,0 +1,217 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // Helper Functions
+    // =========================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDocExists() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveAccount() {
+      return userDocExists()
+        && currentUser().get('accountStatus', '') == 'active';
+    }
+
+    function hasRole(roles) {
+      return isActiveAccount() && currentUser().get('role', '') in roles;
+    }
+
+    function isAdmin() {
+      return hasRole(['admin']);
+    }
+
+    function isStaff() {
+      return hasRole(['admin', 'receptionist']);
+    }
+
+    function isCoach() {
+      return hasRole(['coach']);
+    }
+
+    function staffBranchId() {
+      return currentUser().get('branchId', null);
+    }
+
+    function hasBranchAssigned(b) {
+      return b != null && b != '';
+    }
+
+    function sameBranch(branchId) {
+      return isAdmin()
+        || (hasBranchAssigned(staffBranchId()) && staffBranchId() == branchId)
+        || (!hasBranchAssigned(staffBranchId()) && branchId == 'main_branch');
+    }
+
+    function isAssignedCoach(memberId) {
+      return isCoach()
+        && exists(/databases/$(database)/documents/users/$(memberId))
+        && get(/databases/$(database)/documents/users/$(memberId)).data.get('coachId', null) == request.auth.uid;
+    }
+
+    // =========================================================
+    // 1. Branches & Daily Stats (Analytics)
+    // =========================================================
+    match /branches/{branchId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+
+      // Daily aggregated stats for Admin Panel charts & revenue
+      match /daily_stats/{dateKey} {
+        allow read: if isAdmin();
+        allow create, update: if isStaff() && sameBranch(branchId);
+        allow delete: if false;
+      }
+
+      // Optional live crowd count doc readable by members without exposing revenue
+      match /live_status/{docId} {
+        allow read: if isSignedIn();
+        allow create, update: if isStaff() && sameBranch(branchId);
+        allow delete: if isAdmin();
+      }
+    }
+
+    // =========================================================
+    // 2. Users & Member Subcollections
+    // =========================================================
+    match /users/{userId} {
+      // Read:
+      // - User reads own doc
+      // - Admin reads all
+      // - Receptionist reads members in their branch or pending approval
+      // - Coach reads trainees assigned to them
+      allow read: if isOwner(userId)
+        || isAdmin()
+        || (isStaff() && (!hasBranchAssigned(resource.data.get('branchId', null)) || sameBranch(resource.data.get('branchId', null))))
+        || (isCoach() && resource.data.get('coachId', null) == request.auth.uid);
+
+      // Create:
+      // - New member self-registration (matches AuthenticationRepository.createMemberProfile)
+      // - Or Admin creating staff/coach/member profiles
+      allow create: if (
+        isOwner(userId)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'phone', 'role', 'branchId', 'accountStatus', 'createdAt', 'photoUrl'
+        ])
+        && request.resource.data.uid == userId
+        && request.resource.data.role == 'member'
+        && request.resource.data.accountStatus == 'pending_approval'
+        && request.resource.data.branchId == null
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.phone is string
+      ) || isAdmin();
+
+      // Update:
+      // - Member can only edit safe personal fields (cannot change role, status, or subscription)
+      // - Receptionist can manage members (approve, assign branch/coach, update subscription/check-in)
+      //   but cannot promote anyone to admin/receptionist
+      // - Admin can update everything
+      allow update: if isAdmin()
+        || (
+          isOwner(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'photoUrl', 'latestMetrics'
+          ])
+        )
+        || (
+          isStaff()
+          && resource.data.get('role', 'member') == 'member'
+          && request.resource.data.get('role', 'member') == 'member'
+          && (!hasBranchAssigned(resource.data.get('branchId', null)) || sameBranch(resource.data.get('branchId', null)))
+        )
+        || (
+          isAssignedCoach(userId)
+          && resource.data.get('role', 'member') == 'member'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'latestMetrics', 'ptSessionsRemaining'
+          ])
+        );
+
+      // Delete: Admin only, and cannot delete self
+      allow delete: if isAdmin() && request.auth.uid != userId;
+
+      // Body Metrics Subcollection
+      match /body_metrics/{metricId} {
+        allow read: if isOwner(userId) || isAdmin() || isAssignedCoach(userId)
+          || (isStaff() && sameBranch(get(/databases/$(database)/documents/users/$(userId)).data.get('branchId', 'main_branch')));
+        allow create, update: if isOwner(userId) || isAdmin() || isAssignedCoach(userId)
+          || (isStaff() && sameBranch(get(/databases/$(database)/documents/users/$(userId)).data.get('branchId', 'main_branch')));
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      // Workouts Subcollection
+      match /workouts/{workoutId} {
+        allow read: if isOwner(userId) || isAdmin() || isAssignedCoach(userId);
+        allow create, update, delete: if isOwner(userId) || isAdmin() || isAssignedCoach(userId);
+      }
+
+      // Diet Plans Subcollection
+      match /diet_plans/{dietId} {
+        allow read: if isOwner(userId) || isAdmin() || isAssignedCoach(userId);
+        allow create, update, delete: if isOwner(userId) || isAdmin() || isAssignedCoach(userId);
+      }
+    }
+
+    // =========================================================
+    // 3. Plans (Membership & PT Packages)
+    // =========================================================
+    match /plans/{planId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // =========================================================
+    // 4. Subscriptions (Financial & Membership History)
+    // =========================================================
+    match /subscriptions/{subscriptionId} {
+      allow read: if isAdmin()
+        || (isStaff() && sameBranch(resource.data.branchId))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isStaff()
+        && sameBranch(request.resource.data.branchId)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.amountPaid is number
+        && request.resource.data.amountPaid >= 0
+        && request.resource.data.status in ['active', 'frozen'];
+
+      allow update: if isStaff() && sameBranch(resource.data.branchId);
+
+      // Keep financial records immutable
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 5. Attendance (QR Check-in Audit Log)
+    // =========================================================
+    match /attendance/{checkInId} {
+      allow read: if isAdmin()
+        || (isStaff() && sameBranch(resource.data.branchId))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isStaff()
+        && sameBranch(request.resource.data.branchId)
+        && request.resource.data.scannedBy == request.auth.uid
+        && request.resource.data.status in ['allowed', 'denied_expired', 'denied_frozen'];
+
+      // Attendance logs are append-only
+      allow update, delete: if false;
+    }
+  }
+}
